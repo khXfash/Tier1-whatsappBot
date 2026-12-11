@@ -1,0 +1,8 @@
+secrets/
+.env
+.env.example
+.venv/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/

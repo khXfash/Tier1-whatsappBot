@@ -1,0 +1,19 @@
+{
+  "client_slug": "demo_clinic",
+  "business_name": "عيادات النور التخصصية (Al-Nour Clinics)",
+  "phone_number_id": "1520573924473318",
+  "calendar_id": "5c06cccd6dd52121d1850c145ff07c412f6aeea75b4c809919a127b1ac890453@group.calendar.google.com",
+  "sheet_id": "1nMLTRZxItBVgcagluKIwKYN4d1asimON-bOm9Y-TI1I",
+  "sheet_tab": "Sheet1",
+  "staff_whatsapp": "201000000000",
+  "timezone": "Africa/Cairo",
+  "working_hours": {
+    "start": "12:00",
+    "end": "22:00",
+    "days_off": [
+      "Friday"
+    ]
+  },
+  "slot_duration_minutes": 30,
+  "rag_top_k": 4
+}
