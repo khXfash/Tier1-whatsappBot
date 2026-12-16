@@ -16,6 +16,7 @@ from google import genai
 from google.genai import types
 
 from app.rag import format_rag_context, load_client_prompt, query_knowledge_base
+from app.state import append_turn_row, get_recent_turns, init_db
 from app.tools import execute_tool_call, get_tool_declarations
 
 logger = logging.getLogger(__name__)
@@ -45,16 +46,18 @@ class _SafeFormatDict(dict):
 
 
 class ConversationStore:
-    """In-memory sliding-window conversation history per (client_slug, customer_phone)."""
+    """SQLite-backed sliding-window conversation history per (client_slug, customer_phone)."""
 
     def __init__(self, max_turns: int | None = None) -> None:
         self._max_turns = max_turns or int(os.getenv("MAX_HISTORY_TURNS", "12"))
-        self._store: dict[tuple[str, str], deque[types.Content]] = defaultdict(
-            lambda: deque(maxlen=self._max_turns * 2)
-        )
+        init_db()
 
     def get_history(self, client_slug: str, customer_phone: str) -> list[types.Content]:
-        return list(self._store[(client_slug, customer_phone)])
+        rows = get_recent_turns(client_slug, customer_phone, limit=self._max_turns * 2)
+        return [
+            types.Content(role=role, parts=[types.Part.from_text(text=text)])
+            for role, text in rows
+        ]
 
     def append_turn(
         self,
@@ -62,25 +65,39 @@ class ConversationStore:
         customer_phone: str,
         user_summary: str,
         model_reply: str,
+        system_notes: list[str] | None = None,
     ) -> None:
-        history = self._store[(client_slug, customer_phone)]
         if user_summary.strip():
-            history.append(
-                types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=user_summary.strip())],
-                )
-            )
+            append_turn_row(client_slug, customer_phone, "user", user_summary)
+        for note in system_notes or []:
+            if note.strip():
+                append_turn_row(client_slug, customer_phone, "user", note)
         if model_reply.strip():
-            history.append(
-                types.Content(
-                    role="model",
-                    parts=[types.Part.from_text(text=model_reply.strip())],
-                )
-            )
+            append_turn_row(client_slug, customer_phone, "model", model_reply)
 
 
 _conversation_store = ConversationStore()
+
+
+def _format_tool_system_note(tool_name: str, result: dict[str, Any]) -> str:
+    """Build a short [system] history line after booking/cancel/reschedule."""
+    status = result.get("status", "")
+    if tool_name == "book_appointment" and status == "confirmed":
+        return (
+            f"[system] booked {result.get('date', '')} {result.get('time', '')} "
+            f"{result.get('service', '')} ({result.get('branch', '')})".strip()
+        )
+    if tool_name == "cancel_or_reschedule" and status == "cancelled":
+        return (
+            f"[system] cancelled {result.get('date', '')} {result.get('time', '')} "
+            f"{result.get('service', '')}".strip()
+        )
+    if tool_name == "cancel_or_reschedule" and status == "rescheduled":
+        return (
+            f"[system] rescheduled to {result.get('new_date', '')} "
+            f"{result.get('new_time', '')}".strip()
+        )
+    return ""
 
 
 @lru_cache(maxsize=1)
@@ -89,6 +106,13 @@ def _get_genai_client() -> genai.Client:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not set in environment.")
     return genai.Client(api_key=api_key)
+
+
+def _sanitize_profile_name(name: str) -> str:
+    """Strip newlines/control chars and cap profile name length to 40 chars."""
+    cleaned = " ".join(ch for ch in str(name or "").splitlines()).strip()
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable())
+    return cleaned[:40] if cleaned else "غير معروف"
 
 
 def _render_system_prompt(
@@ -111,6 +135,9 @@ def _render_system_prompt(
     rendered = template.format_map(
         _SafeFormatDict(
             business_name=client_config.get("business_name", client_slug),
+            business_phone=client_config.get(
+                "business_phone", client_config.get("staff_whatsapp", "")
+            ),
             timezone=tz_name,
             current_datetime=now_str,
             working_hours_start=working_hours.get("start", "12:00"),
@@ -119,7 +146,7 @@ def _render_system_prompt(
         )
     )
 
-    customer_label = customer_name or "غير معروف"
+    customer_label = _sanitize_profile_name(customer_name)
     return (
         f"{rendered.strip()}\n\n"
         f"### بيانات العميل الحالي:\n"
@@ -147,10 +174,7 @@ def _build_user_content(
         if att.caption.strip():
             parts.append(types.Part.from_text(text=att.caption.strip()))
             summary_bits.append(att.caption.strip())
-        if att.mime_type.startswith("audio/"):
-            summary_bits.append("[رسالة صوتية من العميل]")
-        else:
-            summary_bits.append(f"[مرفق: {att.mime_type}]")
+        summary_bits.append(f"[مرفق: {att.mime_type}]")
 
     if not parts:
         parts.append(types.Part.from_text(text="مرحباً"))
@@ -225,6 +249,7 @@ async def run_agent_turn(
     )
 
     final_reply = ""
+    system_notes: list[str] = []
     try:
         for iteration in range(MAX_TOOL_ITERATIONS):
             response = await genai_client.aio.models.generate_content(
@@ -249,17 +274,18 @@ async def run_agent_turn(
                 [fc.name for fc in function_calls],
             )
 
-            results = await asyncio.gather(
-                *[
-                    execute_tool_call(
-                        fc.name or "",
-                        dict(fc.args or {}),
-                        client_config=client_config,
-                        customer_phone=customer_phone,
-                    )
-                    for fc in function_calls
-                ]
-            )
+            results = []
+            for fc in function_calls:
+                res = await execute_tool_call(
+                    fc.name or "",
+                    dict(fc.args or {}),
+                    client_config=client_config,
+                    customer_phone=customer_phone,
+                )
+                results.append(res)
+                note = _format_tool_system_note(fc.name or "", res)
+                if note:
+                    system_notes.append(note)
 
             tool_parts = [
                 types.Part.from_function_response(
@@ -281,6 +307,7 @@ async def run_agent_turn(
         client_slug=client_slug,
         customer_phone=customer_phone,
         user_summary=user_summary,
-        model_reply=final_reply,
+        model_reply="" if final_reply == FALLBACK_ERROR_REPLY else final_reply,
+        system_notes=system_notes,
     )
     return final_reply

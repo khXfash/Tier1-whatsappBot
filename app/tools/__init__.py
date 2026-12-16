@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ GOOGLE_SCOPES = [
 ]
 
 
+@lru_cache(maxsize=1)
 def get_google_credentials() -> service_account.Credentials:
     """Load Google Service Account credentials from GOOGLE_SERVICE_ACCOUNT_FILE."""
     cred_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
@@ -61,10 +63,10 @@ def get_tool_declarations() -> list[types.Tool]:
                     ),
                     "service": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional service name requested by the customer.",
+                        description="Service name requested by the customer.",
                     ),
                 },
-                required=["date_str"],
+                required=["date_str", "branch", "service"],
             ),
         ),
         types.FunctionDeclaration(
@@ -79,10 +81,6 @@ def get_tool_declarations() -> list[types.Tool]:
                     "customer_name": types.Schema(
                         type=types.Type.STRING,
                         description="Customer's full name.",
-                    ),
-                    "customer_phone": types.Schema(
-                        type=types.Type.STRING,
-                        description="Customer's phone number (digits with country code).",
                     ),
                     "service": types.Schema(
                         type=types.Type.STRING,
@@ -105,7 +103,7 @@ def get_tool_declarations() -> list[types.Tool]:
                         description="Any additional booking notes.",
                     ),
                 },
-                required=["customer_name", "service", "date_str", "time_str"],
+                required=["customer_name", "service", "branch", "date_str", "time_str"],
             ),
         ),
         types.FunctionDeclaration(
@@ -121,13 +119,13 @@ def get_tool_declarations() -> list[types.Tool]:
                         type=types.Type.STRING,
                         description="Either 'cancel' or 'reschedule'.",
                     ),
-                    "customer_phone": types.Schema(
-                        type=types.Type.STRING,
-                        description="Customer phone number used when booking.",
+                    "confirm": types.Schema(
+                        type=types.Type.BOOLEAN,
+                        description="For 'cancel': set true only after the customer explicitly confirms cancelling the specific appointment.",
                     ),
-                    "event_id": types.Schema(
+                    "branch": types.Schema(
                         type=types.Type.STRING,
-                        description="Google Calendar event ID if known.",
+                        description="Optional branch name if known.",
                     ),
                     "new_date_str": types.Schema(
                         type=types.Type.STRING,
@@ -148,8 +146,8 @@ def get_tool_declarations() -> list[types.Tool]:
         types.FunctionDeclaration(
             name="log_lead_or_booking",
             description=(
-                "Log a lead, inquiry, booking, cancellation, or escalation into the client's "
-                "Google Sheet for CRM tracking."
+                "Log a customer lead or general inquiry into the client's Google Sheet "
+                "for CRM tracking (bookings, cancellations, and escalations are logged automatically)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -157,10 +155,6 @@ def get_tool_declarations() -> list[types.Tool]:
                     "customer_name": types.Schema(
                         type=types.Type.STRING,
                         description="Customer name (or 'غير محدد' if unknown).",
-                    ),
-                    "customer_phone": types.Schema(
-                        type=types.Type.STRING,
-                        description="Customer WhatsApp/phone number.",
                     ),
                     "intent": types.Schema(
                         type=types.Type.STRING,
@@ -241,6 +235,18 @@ def get_tool_declarations() -> list[types.Tool]:
     return [types.Tool(function_declarations=declarations)]
 
 
+_calendar_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_calendar_lock(calendar_id: str) -> asyncio.Lock:
+    """Return a per-calendar asyncio.Lock to serialize booking/reschedule in-process."""
+    lock = _calendar_locks.get(calendar_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _calendar_locks[calendar_id] = lock
+    return lock
+
+
 async def execute_tool_call(
     name: str,
     args: dict[str, Any],
@@ -270,35 +276,44 @@ async def execute_tool_call(
             )
 
         if name == "book_appointment":
-            return await asyncio.to_thread(
-                book_appointment,
-                customer_name=clean_args.get("customer_name", "عميل واتساب"),
-                customer_phone=clean_args.get("customer_phone") or customer_phone,
-                service=clean_args.get("service", ""),
-                date_str=clean_args.get("date_str", ""),
-                time_str=clean_args.get("time_str", ""),
-                branch=clean_args.get("branch", ""),
-                notes=clean_args.get("notes", ""),
-                client_config=client_config,
-            )
+            from app.tools.calendar_tool import resolve_branch_config
+
+            cal_id, _, _ = resolve_branch_config(client_config, clean_args.get("branch", ""))
+            async with _get_calendar_lock(cal_id):
+                return await asyncio.to_thread(
+                    book_appointment,
+                    customer_name=clean_args.get("customer_name", "عميل واتساب"),
+                    customer_phone=customer_phone,
+                    service=clean_args.get("service", ""),
+                    date_str=clean_args.get("date_str", ""),
+                    time_str=clean_args.get("time_str", ""),
+                    branch=clean_args.get("branch", ""),
+                    notes=clean_args.get("notes", ""),
+                    client_config=client_config,
+                )
 
         if name == "cancel_or_reschedule":
-            return await asyncio.to_thread(
-                cancel_or_reschedule,
-                action=clean_args.get("action", ""),
-                customer_phone=clean_args.get("customer_phone") or customer_phone,
-                event_id=clean_args.get("event_id", ""),
-                new_date_str=clean_args.get("new_date_str", ""),
-                new_time_str=clean_args.get("new_time_str", ""),
-                reason=clean_args.get("reason", ""),
-                client_config=client_config,
-            )
+            from app.tools.calendar_tool import resolve_branch_config
+
+            cal_id, _, _ = resolve_branch_config(client_config, clean_args.get("branch", ""))
+            async with _get_calendar_lock(cal_id):
+                return await asyncio.to_thread(
+                    cancel_or_reschedule,
+                    action=clean_args.get("action", ""),
+                    customer_phone=customer_phone,
+                    confirm=bool(clean_args.get("confirm", False)),
+                    branch=clean_args.get("branch", ""),
+                    new_date_str=clean_args.get("new_date_str", ""),
+                    new_time_str=clean_args.get("new_time_str", ""),
+                    reason=clean_args.get("reason", ""),
+                    client_config=client_config,
+                )
 
         if name == "log_lead_or_booking":
             return await asyncio.to_thread(
                 log_lead_or_booking,
                 customer_name=clean_args.get("customer_name", "غير محدد"),
-                customer_phone=clean_args.get("customer_phone") or customer_phone,
+                customer_phone=customer_phone,
                 intent=clean_args.get("intent", "inquiry"),
                 service=clean_args.get("service", ""),
                 branch=clean_args.get("branch", ""),

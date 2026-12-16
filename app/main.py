@@ -17,8 +17,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from app.agent import InboundAttachment, run_agent_turn
-from app.media import download_whatsapp_media, mark_message_as_read, send_whatsapp_text
+from app.media import (
+    download_whatsapp_media,
+    mark_message_as_read,
+    resolve_client_access_token,
+    send_whatsapp_text,
+)
 from app.rag import resolve_client_by_phone_number_id
+from app.state import init_db, is_handed_off, is_message_seen
 
 load_dotenv()
 
@@ -30,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 DEBOUNCE_SECONDS = float(os.getenv("DEBOUNCE_SECONDS", "3.0"))
 DEDUP_TTL_SECONDS = float(os.getenv("DEDUP_TTL_SECONDS", "600"))
+RATE_LIMIT_MAX_MESSAGES = int(os.getenv("RATE_LIMIT_MAX_MESSAGES", "20"))
+RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "600"))
+MAX_TEXT_LENGTH = 2000
+SHUTDOWN_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass(slots=True)
@@ -56,37 +66,54 @@ class DebounceBuffer:
 
 
 class MessageDeduplicator:
-    """In-memory TTL store to ignore duplicate Meta webhook deliveries."""
+    """SQLite-backed TTL store to ignore duplicate Meta webhook deliveries."""
 
     def __init__(self, ttl_seconds: float = DEDUP_TTL_SECONDS) -> None:
         self._ttl = ttl_seconds
-        self._seen: dict[str, float] = {}
+        init_db()
 
     def is_duplicate(self, message_id: str) -> bool:
-        if not message_id:
-            return False
-        now = time.monotonic()
-        self._prune(now)
-        if message_id in self._seen:
-            return True
-        self._seen[message_id] = now
-        return False
-
-    def _prune(self, now: float) -> None:
-        if len(self._seen) < 500:
-            return
-        expired = [k for k, ts in self._seen.items() if now - ts > self._ttl]
-        for key in expired:
-            del self._seen[key]
+        return is_message_seen(message_id, ttl_seconds=self._ttl)
 
 
 _deduplicator = MessageDeduplicator()
 _debounce_buffers: dict[tuple[str, str], DebounceBuffer] = {}
+_conversation_locks: dict[tuple[str, str], asyncio.Lock] = {}
+_conversation_lock_refs: dict[tuple[str, str], int] = {}
+_rate_limit_windows: dict[tuple[str, str], list[float]] = {}
 _background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _is_rate_limited(phone_number_id: str, customer_phone: str) -> bool:
+    """Enforce per-phone rate limit (default 20 messages per 10 minutes)."""
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    key = (phone_number_id, customer_phone)
+    timestamps = [ts for ts in _rate_limit_windows.get(key, []) if ts > cutoff]
+    if len(timestamps) >= RATE_LIMIT_MAX_MESSAGES:
+        _rate_limit_windows[key] = timestamps
+        return True
+    timestamps.append(now)
+    _rate_limit_windows[key] = timestamps
+    return False
+
+
+REQUIRED_ENV_VARS = (
+    "META_APP_SECRET",
+    "META_VERIFY_TOKEN",
+    "META_ACCESS_TOKEN",
+    "GEMINI_API_KEY",
+    "GOOGLE_SERVICE_ACCOUNT_FILE",
+)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    missing = [name for name in REQUIRED_ENV_VARS if not os.getenv(name, "").strip()]
+    if missing:
+        raise RuntimeError(
+            f"Missing required environment variables: {', '.join(missing)}"
+        )
     logger.info(
         "WhatsApp AI Agent starting (debounce=%.1fs, dedup_ttl=%.0fs)",
         DEBOUNCE_SECONDS,
@@ -96,9 +123,15 @@ async def lifespan(_app: FastAPI):
     for buf in list(_debounce_buffers.values()):
         if buf.timer_task and not buf.timer_task.done():
             buf.timer_task.cancel()
-    for task in list(_background_tasks):
-        if not task.done():
-            task.cancel()
+    if _background_tasks:
+        logger.info("Waiting for %d in-flight task(s) to finish...", len(_background_tasks))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*list(_background_tasks), return_exceptions=True),
+                timeout=SHUTDOWN_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Timed out waiting for in-flight tasks during shutdown.")
     logger.info("WhatsApp AI Agent shut down cleanly.")
 
 
@@ -110,10 +143,11 @@ app = FastAPI(
 
 
 def _verify_meta_signature(raw_body: bytes, signature_header: str | None) -> bool:
-    """Verify X-Hub-Signature-256 if META_APP_SECRET is configured."""
+    """Verify X-Hub-Signature-256; fail closed if META_APP_SECRET is missing."""
     app_secret = os.getenv("META_APP_SECRET", "").strip()
     if not app_secret:
-        return True
+        logger.error("META_APP_SECRET is not configured; rejecting webhook request.")
+        return False
     if not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = hmac.new(
@@ -131,7 +165,7 @@ def _extract_queued_message(msg: dict[str, Any], customer_name: str) -> QueuedMe
     msg_type = str(msg.get("type", ""))
 
     if msg_type == "text":
-        body = msg.get("text", {}).get("body", "")
+        body = str(msg.get("text", {}).get("body", ""))[:MAX_TEXT_LENGTH]
         return QueuedMessage(
             message_id=msg_id,
             msg_type="text",
@@ -139,14 +173,16 @@ def _extract_queued_message(msg: dict[str, Any], customer_name: str) -> QueuedMe
             customer_name=customer_name,
         )
 
-    if msg_type in {"audio", "voice"}:
-        media_id = msg.get(msg_type, {}).get("id", "")
-        return QueuedMessage(
-            message_id=msg_id,
-            msg_type="audio",
-            media_id=media_id,
-            customer_name=customer_name,
-        )
+    if msg_type == "button":
+        btn = msg.get("button", {})
+        body = str(btn.get("text") or btn.get("payload") or "")[:MAX_TEXT_LENGTH]
+        if body:
+            return QueuedMessage(
+                message_id=msg_id,
+                msg_type="text",
+                text=body,
+                customer_name=customer_name,
+            )
 
     if msg_type == "image":
         img = msg.get("image", {})
@@ -154,7 +190,7 @@ def _extract_queued_message(msg: dict[str, Any], customer_name: str) -> QueuedMe
             message_id=msg_id,
             msg_type="image",
             media_id=img.get("id", ""),
-            caption=img.get("caption", ""),
+            caption=str(img.get("caption", ""))[:MAX_TEXT_LENGTH],
             customer_name=customer_name,
         )
 
@@ -162,7 +198,7 @@ def _extract_queued_message(msg: dict[str, Any], customer_name: str) -> QueuedMe
         interactive = msg.get("interactive", {})
         itype = interactive.get("type")
         reply = interactive.get(itype, {}) if itype else {}
-        title = reply.get("title") or reply.get("id") or ""
+        title = str(reply.get("title") or reply.get("id") or "")[:MAX_TEXT_LENGTH]
         if title:
             return QueuedMessage(
                 message_id=msg_id,
@@ -186,6 +222,7 @@ async def _process_conversation_batch(
     attachments: list[InboundAttachment] = []
     customer_name = ""
 
+    access_token = resolve_client_access_token(client_config)
     for item in batch:
         if item.customer_name and not customer_name:
             customer_name = item.customer_name
@@ -193,7 +230,9 @@ async def _process_conversation_batch(
             texts.append(item.text)
         if item.media_id:
             try:
-                raw_bytes, mime_type = await download_whatsapp_media(item.media_id)
+                raw_bytes, mime_type = await download_whatsapp_media(
+                    item.media_id, access_token=access_token
+                )
                 attachments.append(
                     InboundAttachment(
                         data=raw_bytes,
@@ -203,10 +242,17 @@ async def _process_conversation_batch(
                 )
             except Exception as exc:
                 logger.exception("Failed downloading media %s: %s", item.media_id, exc)
-                texts.append("(تعذر تحميل الملف الصوتي أو الصورة المرسلة)")
+                texts.append("(تعذر تحميل الصورة المرسلة)")
 
     if batch:
-        await mark_message_as_read(phone_number_id, batch[-1].message_id)
+        await mark_message_as_read(
+            phone_number_id, batch[-1].message_id, access_token=access_token
+        )
+
+    client_slug = client_config.get("client_slug", "")
+    if is_handed_off(client_slug, customer_phone):
+        logger.info("[%s] Skipping agent for %s (active handoff)", client_slug, customer_phone)
+        return
 
     reply_text = await run_agent_turn(
         client_config=client_config,
@@ -227,7 +273,51 @@ async def _process_conversation_batch(
             phone_number_id=phone_number_id,
             to=customer_phone,
             text=reply_text,
+            access_token=access_token,
         )
+
+
+async def _reply_once(
+    phone_number_id: str,
+    customer_phone: str,
+    message_id: str,
+    reply: str,
+    access_token: str,
+) -> None:
+    """Mark an inbound message as read and send a single canned reply."""
+    await mark_message_as_read(phone_number_id, message_id, access_token=access_token)
+    await send_whatsapp_text(
+        phone_number_id=phone_number_id,
+        to=customer_phone,
+        text=reply,
+        access_token=access_token,
+    )
+
+
+async def _run_serialized_batch(key: tuple[str, str], buf: DebounceBuffer) -> None:
+    """Serialize batch processing per (phone_number_id, customer_phone) and clean up idle locks."""
+    lock = _conversation_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _conversation_locks[key] = lock
+    _conversation_lock_refs[key] = _conversation_lock_refs.get(key, 0) + 1
+
+    try:
+        async with lock:
+            await _process_conversation_batch(
+                phone_number_id=buf.phone_number_id,
+                customer_phone=buf.customer_phone,
+                client_config=buf.client_config,
+                batch=buf.messages,
+            )
+    finally:
+        remaining = _conversation_lock_refs.get(key, 1) - 1
+        if remaining <= 0:
+            _conversation_lock_refs.pop(key, None)
+            if key not in _debounce_buffers and not lock.locked():
+                _conversation_locks.pop(key, None)
+        else:
+            _conversation_lock_refs[key] = remaining
 
 
 async def _debounced_flush(key: tuple[str, str]) -> None:
@@ -241,14 +331,7 @@ async def _debounced_flush(key: tuple[str, str]) -> None:
     if not buf or not buf.messages:
         return
 
-    task = asyncio.create_task(
-        _process_conversation_batch(
-            phone_number_id=buf.phone_number_id,
-            customer_phone=buf.customer_phone,
-            client_config=buf.client_config,
-            batch=buf.messages,
-        )
-    )
+    task = asyncio.create_task(_run_serialized_batch(key, buf))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     task.add_done_callback(_log_task_exception)
@@ -349,7 +432,35 @@ async def receive_webhook(request: Request) -> dict[str, str]:
                 if not customer_phone:
                     continue
 
+                if _is_rate_limited(phone_number_id, customer_phone):
+                    logger.warning(
+                        "Rate limit exceeded for %s on %s", customer_phone, phone_number_id
+                    )
+                    continue
+
                 customer_name = contacts.get(customer_phone, "")
+                msg_type = str(msg.get("type", ""))
+                access_token = resolve_client_access_token(client_config)
+
+                if msg_type in {"audio", "voice"}:
+                    reply = client_config.get(
+                        "unsupported_audio_reply",
+                        "I can only read text messages and images right now. Could you type your message?",
+                    )
+                    task = asyncio.create_task(
+                        _reply_once(
+                            phone_number_id=phone_number_id,
+                            customer_phone=customer_phone,
+                            message_id=msg_id,
+                            reply=reply,
+                            access_token=access_token,
+                        )
+                    )
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+                    task.add_done_callback(_log_task_exception)
+                    continue
+
                 queued = _extract_queued_message(msg, customer_name)
                 if queued:
                     _enqueue_message(
@@ -358,5 +469,22 @@ async def receive_webhook(request: Request) -> dict[str, str]:
                         client_config=client_config,
                         queued=queued,
                     )
+                else:
+                    reply = client_config.get(
+                        "unsupported_audio_reply",
+                        "I can only read text messages and images right now. Could you type your message?",
+                    )
+                    task = asyncio.create_task(
+                        _reply_once(
+                            phone_number_id=phone_number_id,
+                            customer_phone=customer_phone,
+                            message_id=msg_id,
+                            reply=reply,
+                            access_token=access_token,
+                        )
+                    )
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+                    task.add_done_callback(_log_task_exception)
 
     return {"status": "accepted"}

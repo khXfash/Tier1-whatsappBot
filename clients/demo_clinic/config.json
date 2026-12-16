@@ -2,10 +2,15 @@
   "client_slug": "demo_clinic",
   "business_name": "عيادات النور التخصصية (Al-Nour Clinics)",
   "phone_number_id": "1520573924473318",
+  "access_token_env": "META_ACCESS_TOKEN",
   "calendar_id": "5c06cccd6dd52121d1850c145ff07c412f6aeea75b4c809919a127b1ac890453@group.calendar.google.com",
   "sheet_id": "1nMLTRZxItBVgcagluKIwKYN4d1asimON-bOm9Y-TI1I",
   "sheet_tab": "Sheet1",
   "staff_whatsapp": "201000000000",
+  "business_phone": "+201000000000",
+  "handoff_hours": 12,
+  "escalation_template_name": "staff_escalation_alert",
+  "escalation_template_lang": "ar",
   "timezone": "Africa/Cairo",
   "working_hours": {
     "start": "12:00",
@@ -14,6 +19,38 @@
       "Friday"
     ]
   },
+  "branches": {
+    "مدينة نصر": {
+      "calendar_id": "5c06cccd6dd52121d1850c145ff07c412f6aeea75b4c809919a127b1ac890453@group.calendar.google.com",
+      "working_hours": {
+        "start": "12:00",
+        "end": "22:00",
+        "days_off": ["Friday"]
+      }
+    },
+    "المهندسين": {
+      "calendar_id": "5c06cccd6dd52121d1850c145ff07c412f6aeea75b4c809919a127b1ac890453@group.calendar.google.com",
+      "working_hours": {
+        "start": "13:00",
+        "end": "22:00",
+        "days_off": ["Friday"]
+      }
+    }
+  },
+  "services": {
+    "كشف جلدية": {"duration_minutes": 30},
+    "تنظيف بشرة هيدرافيشل": {"duration_minutes": 45},
+    "ليزر إزالة شعر": {"duration_minutes": 60},
+    "بلازما للشعر أو الوجه": {"duration_minutes": 30},
+    "كشف أسنان": {"duration_minutes": 30},
+    "تنظيف وتلميع الجير": {"duration_minutes": 45},
+    "تبييض الأسنان بالليزر": {"duration_minutes": 60},
+    "حشو تجميلي": {"duration_minutes": 45},
+    "كشف تغذية": {"duration_minutes": 30}
+  },
   "slot_duration_minutes": 30,
+  "max_upcoming_bookings_per_phone": 3,
+  "cancellation_notice_hours": 3,
+  "unsupported_audio_reply": "أنا حالياً بقرأ الرسائل النصية والصور فقط، ممكن تكتب رسالتك من فضلك؟",
   "rag_top_k": 4
 }

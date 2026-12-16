@@ -66,13 +66,42 @@ def list_client_slugs() -> list[str]:
     )
 
 
+_client_map_cache: dict[str, dict[str, Any]] = {}
+_client_mtimes: dict[str, int] = {}
+
+
+def _refresh_client_map_if_needed() -> None:
+    """Rebuild phone_number_id -> config map only when any config.json mtime changes."""
+    clients_dir = get_clients_dir()
+    if not clients_dir.exists():
+        return
+
+    current_mtimes: dict[str, int] = {}
+    for entry in clients_dir.iterdir():
+        cfg_path = entry / "config.json"
+        if entry.is_dir() and cfg_path.is_file():
+            current_mtimes[entry.name] = cfg_path.stat().st_mtime_ns
+
+    if current_mtimes == _client_mtimes and _client_map_cache:
+        return
+
+    new_map: dict[str, dict[str, Any]] = {}
+    for slug in sorted(current_mtimes):
+        config = load_client_config(slug)
+        pid = str(config.get("phone_number_id", "")).strip()
+        if pid:
+            new_map[pid] = config
+
+    _client_map_cache.clear()
+    _client_map_cache.update(new_map)
+    _client_mtimes.clear()
+    _client_mtimes.update(current_mtimes)
+
+
 def resolve_client_by_phone_number_id(phone_number_id: str) -> dict[str, Any] | None:
     """Find the client config matching an incoming Meta phone_number_id."""
-    for slug in list_client_slugs():
-        config = load_client_config(slug)
-        if str(config.get("phone_number_id", "")) == str(phone_number_id):
-            return config
-    return None
+    _refresh_client_map_if_needed()
+    return _client_map_cache.get(str(phone_number_id).strip())
 
 
 @lru_cache(maxsize=1)
@@ -120,7 +149,7 @@ def embed_texts(
     if not texts:
         return []
     genai_client = _get_genai_client()
-    model = os.getenv("GEMINI_EMBEDDING_MODEL", "text-embedding-004")
+    model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2")
     vectors: list[list[float]] = []
 
     for start in range(0, len(texts), batch_size):
@@ -147,11 +176,22 @@ def index_chunks(
 ) -> int:
     """Index text chunks into a client's ChromaDB collection.
 
-    Each item in ``chunks`` must have ``id``, ``text``, and ``metadata``.
+    Computes embeddings before resetting the collection so an embedding failure
+    never leaves an empty collection.
     """
+    if not chunks:
+        if reset:
+            try:
+                get_chroma_client().delete_collection(name=collection_name_for_client(client_slug))
+            except Exception:
+                pass
+        return 0
+
+    texts = [c["text"] for c in chunks]
+    embeddings = embed_texts(texts, task_type="RETRIEVAL_DOCUMENT")
+
     chroma = get_chroma_client()
     col_name = collection_name_for_client(client_slug)
-
     if reset:
         try:
             chroma.delete_collection(name=col_name)
@@ -159,11 +199,6 @@ def index_chunks(
             pass
 
     collection = get_client_collection(client_slug)
-    if not chunks:
-        return 0
-
-    texts = [c["text"] for c in chunks]
-    embeddings = embed_texts(texts, task_type="RETRIEVAL_DOCUMENT")
     collection.upsert(
         ids=[c["id"] for c in chunks],
         documents=texts,

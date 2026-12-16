@@ -95,7 +95,7 @@ def log_lead_or_booking(
         .append(
             spreadsheetId=sheet_id,
             range=_format_range(tab_name, "A:J"),
-            valueInputOption="USER_ENTERED",
+            valueInputOption="RAW",
             insertDataOption="INSERT_ROWS",
             body={"values": [row]},
         )

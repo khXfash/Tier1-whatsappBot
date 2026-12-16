@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import pytz
@@ -11,6 +11,11 @@ import pytz
 from app.tools import build_google_service
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_phone(phone: str) -> str:
+    """Normalize a phone number to digits only for consistent storage and matching."""
+    return "".join(ch for ch in str(phone or "") if ch.isdigit())
 
 
 def _get_timezone(client_config: dict[str, Any]) -> pytz.BaseTzInfo:
@@ -57,12 +62,115 @@ def _parse_event_bounds(
     return None
 
 
+def resolve_branch_config(
+    client_config: dict[str, Any], branch: str
+) -> tuple[str, dict[str, Any], str | None]:
+    """Resolve (calendar_id, working_hours, error) for a branch name."""
+    branches = client_config.get("branches") or {}
+    default_cal = client_config.get("calendar_id", "primary")
+    default_wh = client_config.get("working_hours", {})
+
+    if not branches:
+        return default_cal, default_wh, None
+
+    cleaned = branch.strip()
+    if not cleaned:
+        available = ", ".join(branches.keys())
+        return default_cal, default_wh, f"برجاء تحديد الفرع ({available})."
+
+    for name, b_cfg in branches.items():
+        if name == cleaned or cleaned in name or name in cleaned:
+            return (
+                b_cfg.get("calendar_id", default_cal),
+                b_cfg.get("working_hours", default_wh),
+                None,
+            )
+
+    available = ", ".join(branches.keys())
+    return default_cal, default_wh, f"الفرع '{branch}' غير موجود. الفروع المتاحة: {available}."
+
+
+def _resolve_service_duration(client_config: dict[str, Any], service: str) -> int:
+    """Return slot duration in minutes for a service, falling back to default."""
+    default_minutes = int(client_config.get("slot_duration_minutes", 30))
+    services = client_config.get("services") or {}
+    cleaned = service.strip()
+    if not cleaned or not services:
+        return default_minutes
+
+    for name, s_cfg in services.items():
+        if name == cleaned or cleaned in name or name in cleaned:
+            return int(s_cfg.get("duration_minutes", default_minutes))
+    return default_minutes
+
+
+def _generate_slots(
+    client_config: dict[str, Any],
+    target_date: date,
+    branch: str,
+    service: str,
+    *,
+    now: datetime | None = None,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Generate valid HH:MM start slots for a branch, service, and date.
+
+    Returns ``(slots, error_dict)``. Covers working hours, days off, past dates/times,
+    and service-duration grid alignment.
+    """
+    tz = _get_timezone(client_config)
+    current = now or datetime.now(tz)
+
+    if target_date < current.date():
+        return [], {
+            "status": "ok",
+            "date": target_date.isoformat(),
+            "is_past": True,
+            "available_slots": [],
+            "message": "التاريخ المطلوب في الماضي.",
+        }
+
+    _cal_id, working_hours, branch_err = resolve_branch_config(client_config, branch)
+    if branch_err:
+        return [], {"status": "error", "error": branch_err}
+
+    days_off = {d.strip().lower() for d in working_hours.get("days_off", [])}
+    day_name = target_date.strftime("%A").lower()
+    if day_name in days_off:
+        return [], {
+            "status": "ok",
+            "date": target_date.isoformat(),
+            "day_name": target_date.strftime("%A"),
+            "is_day_off": True,
+            "available_slots": [],
+            "message": "اليوم إجازة رسمية للفرع.",
+        }
+
+    start_t = _parse_hhmm(working_hours.get("start", "12:00"))
+    end_t = _parse_hhmm(working_hours.get("end", "22:00"))
+    slot_minutes = _resolve_service_duration(client_config, service)
+
+    day_start = tz.localize(datetime.combine(target_date, start_t))
+    day_end = tz.localize(datetime.combine(target_date, end_t))
+    cutoff = current + timedelta(minutes=15)
+
+    slots: list[str] = []
+    cursor = day_start
+    delta = timedelta(minutes=slot_minutes)
+    while cursor + delta <= day_end:
+        if cursor > cutoff:
+            slots.append(cursor.strftime("%H:%M"))
+        cursor += delta
+    return slots, None
+
+
 def _list_busy_intervals(
     service: Any,
     calendar_id: str,
     day_start: datetime,
     day_end: datetime,
     tz: pytz.BaseTzInfo,
+    *,
+    ignore_event_id: str = "",
 ) -> list[tuple[datetime, datetime]]:
     """Fetch confirmed events within [day_start, day_end] as busy intervals."""
     resp = (
@@ -78,6 +186,8 @@ def _list_busy_intervals(
     )
     busy: list[tuple[datetime, datetime]] = []
     for ev in resp.get("items", []):
+        if ignore_event_id and ev.get("id") == ignore_event_id:
+            continue
         if ev.get("status") == "cancelled":
             continue
         if ev.get("transparency") == "transparent":
@@ -113,48 +223,26 @@ def check_available_slots(
             "error": f"Invalid date format '{date_str}'. Use YYYY-MM-DD.",
         }
 
-    now = datetime.now(tz)
-    if target_date < now.date():
-        return {
-            "status": "ok",
-            "date": date_str,
-            "is_past": True,
-            "available_slots": [],
-            "message": "التاريخ المطلوب في الماضي.",
-        }
+    valid_slots, err = _generate_slots(client_config, target_date, branch, service)
+    if err is not None:
+        return err
 
-    working_hours = client_config.get("working_hours", {})
-    days_off = {d.strip().lower() for d in working_hours.get("days_off", [])}
-    day_name = target_date.strftime("%A").lower()
-    if day_name in days_off:
-        return {
-            "status": "ok",
-            "date": date_str,
-            "day_name": target_date.strftime("%A"),
-            "is_day_off": True,
-            "available_slots": [],
-            "message": "اليوم إجازة رسمية للعيادة.",
-        }
-
+    calendar_id, working_hours, _ = resolve_branch_config(client_config, branch)
+    slot_minutes = _resolve_service_duration(client_config, service)
     start_t = _parse_hhmm(working_hours.get("start", "12:00"))
     end_t = _parse_hhmm(working_hours.get("end", "22:00"))
-    slot_minutes = int(client_config.get("slot_duration_minutes", 30))
-
     day_start = tz.localize(datetime.combine(target_date, start_t))
     day_end = tz.localize(datetime.combine(target_date, end_t))
 
     cal = build_google_service("calendar", "v3")
-    calendar_id = client_config.get("calendar_id", "primary")
     busy = _list_busy_intervals(cal, calendar_id, day_start, day_end, tz)
 
-    available: list[str] = []
-    cursor = day_start
     delta = timedelta(minutes=slot_minutes)
-    while cursor + delta <= day_end:
-        slot_end = cursor + delta
-        if cursor > now + timedelta(minutes=15) and not _overlaps(cursor, slot_end, busy):
-            available.append(cursor.strftime("%H:%M"))
-        cursor += delta
+    available: list[str] = []
+    for hhmm in valid_slots:
+        slot_start = tz.localize(datetime.combine(target_date, _parse_hhmm(hhmm)))
+        if not _overlaps(slot_start, slot_start + delta, busy):
+            available.append(hhmm)
 
     return {
         "status": "ok",
@@ -179,7 +267,7 @@ def book_appointment(
     *,
     client_config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Create a Google Calendar event if the requested slot is free."""
+    """Create a Google Calendar event after validating rules, cap, and availability."""
     tz = _get_timezone(client_config)
     try:
         target_date = datetime.strptime(date_str.strip(), "%Y-%m-%d").date()
@@ -190,28 +278,46 @@ def book_appointment(
             "error": "Invalid date_str (YYYY-MM-DD) or time_str (HH:MM).",
         }
 
-    slot_minutes = int(client_config.get("slot_duration_minutes", 30))
+    valid_slots, err = _generate_slots(client_config, target_date, branch, service)
+    if err is not None:
+        return err if err.get("status") == "error" else {
+            "status": "error",
+            "error": err.get("message", "الميعاد المطلوب غير متاح للحجز."),
+        }
+
+    normalized_time = target_time.strftime("%H:%M")
+    if normalized_time not in valid_slots:
+        return {
+            "status": "invalid_slot",
+            "error": f"الميعاد {normalized_time} غير متاح ضمن مواعيد العمل أو تقسيم المواعيد. المواعيد المتاحة: {', '.join(valid_slots[:6])}",
+        }
+
+    calendar_id, _, _ = resolve_branch_config(client_config, branch)
+    slot_minutes = _resolve_service_duration(client_config, service)
     slot_start = tz.localize(datetime.combine(target_date, target_time))
     slot_end = slot_start + timedelta(minutes=slot_minutes)
 
-    if slot_start <= datetime.now(tz):
+    cal = build_google_service("calendar", "v3")
+
+    max_bookings = int(client_config.get("max_upcoming_bookings_per_phone", 3))
+    existing = _find_customer_events(cal, calendar_id, customer_phone, tz)
+    if len(existing) >= max_bookings:
         return {
-            "status": "error",
-            "error": "Cannot book an appointment in the past.",
+            "status": "limit_reached",
+            "error": f"لديك بالفعل {len(existing)} حجوزات قادمة مسجلة (الحد الأقصى {max_bookings}). برجاء إلغاء أو تعديل أحدها أولاً.",
         }
 
-    cal = build_google_service("calendar", "v3")
-    calendar_id = client_config.get("calendar_id", "primary")
     busy = _list_busy_intervals(cal, calendar_id, slot_start, slot_end, tz)
     if _overlaps(slot_start, slot_end, busy):
         return {
             "status": "conflict",
-            "error": f"الميعاد {date_str} {time_str} غير متاح حالياً. برجاء اختيار ميعاد آخر.",
+            "error": f"الميعاد {date_str} {normalized_time} غير متاح حالياً. برجاء اختيار ميعاد آخر.",
         }
 
+    normalized_phone = _normalize_phone(customer_phone)
     description_lines = [
         f"العميل: {customer_name}",
-        f"رقم الهاتف: {customer_phone}",
+        f"رقم الهاتف: {normalized_phone}",
         f"الخدمة: {service}",
     ]
     if branch:
@@ -227,7 +333,7 @@ def book_appointment(
         "end": {"dateTime": slot_end.isoformat(), "timeZone": str(tz)},
         "extendedProperties": {
             "private": {
-                "customer_phone": customer_phone,
+                "customer_phone": normalized_phone,
                 "client_slug": client_config.get("client_slug", ""),
                 "service": service,
                 "branch": branch,
@@ -236,29 +342,74 @@ def book_appointment(
     }
 
     created = cal.events().insert(calendarId=calendar_id, body=event_body).execute()
-    logger.info("Booked calendar event %s for %s", created.get("id"), customer_phone)
+    logger.info("Booked calendar event %s for %s", created.get("id"), normalized_phone)
+
+    try:
+        from app.tools.sheets_tool import log_lead_or_booking
+
+        log_lead_or_booking(
+            customer_name=customer_name,
+            customer_phone=normalized_phone,
+            intent="booking",
+            service=service,
+            branch=branch,
+            appointment_datetime=f"{date_str} {normalized_time}",
+            status="confirmed",
+            notes=notes,
+            client_config=client_config,
+        )
+    except Exception as sheet_exc:
+        logger.warning("Non-fatal sheet log failure after booking: %s", sheet_exc)
 
     return {
         "status": "confirmed",
         "event_id": created.get("id", ""),
         "html_link": created.get("htmlLink", ""),
         "customer_name": customer_name,
-        "customer_phone": customer_phone,
+        "customer_phone": normalized_phone,
         "service": service,
         "branch": branch,
         "date": date_str,
-        "time": time_str,
+        "time": normalized_time,
+        "duration_minutes": slot_minutes,
         "timezone": str(tz),
     }
 
 
-def _find_customer_event(
+def _is_owned_by_phone(event: dict[str, Any], normalized_phone: str) -> bool:
+    """Verify explicit ownership via private extendedProperties.customer_phone."""
+    if not normalized_phone:
+        return False
+    private_props = event.get("extendedProperties", {}).get("private", {})
+    return _normalize_phone(private_props.get("customer_phone", "")) == normalized_phone
+
+
+def _format_event_summary(event: dict[str, Any], tz: pytz.BaseTzInfo) -> dict[str, str]:
+    """Extract service, date, time, and summary for user confirmation."""
+    private_props = event.get("extendedProperties", {}).get("private", {})
+    service = private_props.get("service") or event.get("summary", "")
+    bounds = _parse_event_bounds(event, tz)
+    date_str = bounds[0].strftime("%Y-%m-%d") if bounds else ""
+    time_str = bounds[0].strftime("%H:%M") if bounds else ""
+    return {
+        "service": service,
+        "date": date_str,
+        "time": time_str,
+        "summary": event.get("summary", ""),
+    }
+
+
+def _find_customer_events(
     cal: Any,
     calendar_id: str,
     customer_phone: str,
     tz: pytz.BaseTzInfo,
-) -> dict[str, Any] | None:
-    """Locate the nearest upcoming event matching the customer's phone."""
+) -> list[dict[str, Any]]:
+    """Locate upcoming non-cancelled events owned by the sender's normalized phone."""
+    normalized_phone = _normalize_phone(customer_phone)
+    if not normalized_phone:
+        return []
+
     now_iso = datetime.now(tz).isoformat()
     resp = (
         cal.events()
@@ -267,45 +418,30 @@ def _find_customer_event(
             timeMin=now_iso,
             singleEvents=True,
             orderBy="startTime",
-            privateExtendedProperty=f"customer_phone={customer_phone}",
-            maxResults=5,
+            privateExtendedProperty=f"customer_phone={normalized_phone}",
+            maxResults=10,
         )
         .execute()
     )
-    items = [ev for ev in resp.get("items", []) if ev.get("status") != "cancelled"]
-    if items:
-        return items[0]
-
-    # Fallback text search if event was created manually without extendedProperties
-    fallback = (
-        cal.events()
-        .list(
-            calendarId=calendar_id,
-            timeMin=now_iso,
-            singleEvents=True,
-            orderBy="startTime",
-            q=customer_phone,
-            maxResults=5,
-        )
-        .execute()
-    )
-    fallback_items = [
-        ev for ev in fallback.get("items", []) if ev.get("status") != "cancelled"
+    return [
+        ev
+        for ev in resp.get("items", [])
+        if ev.get("status") != "cancelled" and _is_owned_by_phone(ev, normalized_phone)
     ]
-    return fallback_items[0] if fallback_items else None
 
 
 def cancel_or_reschedule(
     action: str,
     customer_phone: str,
-    event_id: str = "",
+    confirm: bool = False,
+    branch: str = "",
     new_date_str: str = "",
     new_time_str: str = "",
     reason: str = "",
     *,
     client_config: dict[str, Any],
 ) -> dict[str, Any]:
-    """Cancel or reschedule an upcoming appointment on Google Calendar."""
+    """Cancel or reschedule an upcoming appointment owned by the sender's phone."""
     normalized_action = action.strip().lower()
     if normalized_action not in {"cancel", "reschedule"}:
         return {
@@ -315,31 +451,80 @@ def cancel_or_reschedule(
 
     tz = _get_timezone(client_config)
     cal = build_google_service("calendar", "v3")
-    calendar_id = client_config.get("calendar_id", "primary")
+    calendar_id, _, _ = resolve_branch_config(client_config, branch) if branch else (
+        client_config.get("calendar_id", "primary"),
+        client_config.get("working_hours", {}),
+        None,
+    )
 
-    target_event: dict[str, Any] | None = None
-    if event_id.strip():
-        target_event = (
-            cal.events().get(calendarId=calendar_id, eventId=event_id.strip()).execute()
-        )
-    else:
-        target_event = _find_customer_event(cal, calendar_id, customer_phone, tz)
-
-    if not target_event:
+    events = _find_customer_events(cal, calendar_id, customer_phone, tz)
+    if not events:
         return {
             "status": "not_found",
             "error": "لم يتم العثور على حجز قادم مسجل بهذا الرقم.",
         }
 
+    if len(events) > 1:
+        return {
+            "status": "multiple_found",
+            "events": [_format_event_summary(ev, tz) for ev in events],
+            "message": "يوجد أكثر من حجز قادم مسجل بهذا الرقم. برجاء تحديد الميعاد المطلوب.",
+        }
+
+    target_event = events[0]
     found_id = target_event["id"]
+    private_props = target_event.get("extendedProperties", {}).get("private", {})
+    event_branch = branch or private_props.get("branch", "")
+    event_service = private_props.get("service", "")
 
     if normalized_action == "cancel":
-        cal.events().delete(calendarId=calendar_id, eventId=found_id).execute()
-        logger.info("Cancelled event %s for %s", found_id, customer_phone)
+        notice_hours = float(client_config.get("cancellation_notice_hours", 3))
+        bounds = _parse_event_bounds(target_event, tz)
+        if bounds and (bounds[0] - datetime.now(tz)) < timedelta(hours=notice_hours):
+            return {
+                "status": "policy_blocked",
+                "requires_escalation": True,
+                **_format_event_summary(target_event, tz),
+                "error": f"سياسة العيادة تتطلب الإبلاغ قبل الميعاد بـ {int(notice_hours)} ساعات على الأقل. سيتم تحويلك لفريق العيادة للمساعدة.",
+            }
+
+        if not confirm:
+            return {
+                "status": "needs_confirmation",
+                **_format_event_summary(target_event, tz),
+            }
+
+        existing_desc = target_event.get("description", "")
+        if reason:
+            existing_desc = f"{existing_desc}\nسبب الإلغاء: {reason}".strip()
+
+        cal.events().patch(
+            calendarId=calendar_id,
+            eventId=found_id,
+            body={"status": "cancelled", "description": existing_desc},
+        ).execute()
+        logger.info("Cancelled event %s for %s", found_id, _normalize_phone(customer_phone))
+        summary_info = _format_event_summary(target_event, tz)
+        try:
+            from app.tools.sheets_tool import log_lead_or_booking
+
+            log_lead_or_booking(
+                customer_name=summary_info.get("summary", "غير محدد"),
+                customer_phone=_normalize_phone(customer_phone),
+                intent="cancel",
+                service=summary_info.get("service", ""),
+                branch=event_branch,
+                appointment_datetime=f"{summary_info.get('date', '')} {summary_info.get('time', '')}".strip(),
+                status="cancelled",
+                notes=reason,
+                client_config=client_config,
+            )
+        except Exception as sheet_exc:
+            logger.warning("Non-fatal sheet log failure after cancel: %s", sheet_exc)
         return {
             "status": "cancelled",
             "event_id": found_id,
-            "summary": target_event.get("summary", ""),
+            **summary_info,
             "reason": reason,
         }
 
@@ -358,15 +543,31 @@ def cancel_or_reschedule(
             "error": "Invalid new_date_str (YYYY-MM-DD) or new_time_str (HH:MM).",
         }
 
-    slot_minutes = int(client_config.get("slot_duration_minutes", 30))
+    valid_slots, err = _generate_slots(client_config, new_date, event_branch, event_service)
+    if err is not None:
+        return err if err.get("status") == "error" else {
+            "status": "error",
+            "error": err.get("message", "الميعاد الجديد غير متاح."),
+        }
+
+    normalized_time = new_time.strftime("%H:%M")
+    if normalized_time not in valid_slots:
+        return {
+            "status": "invalid_slot",
+            "error": f"الميعاد {normalized_time} غير متاح ضمن مواعيد العمل أو تقسيم المواعيد.",
+        }
+
+    slot_minutes = _resolve_service_duration(client_config, event_service)
     new_start = tz.localize(datetime.combine(new_date, new_time))
     new_end = new_start + timedelta(minutes=slot_minutes)
 
-    busy = _list_busy_intervals(cal, calendar_id, new_start, new_end, tz)
+    busy = _list_busy_intervals(
+        cal, calendar_id, new_start, new_end, tz, ignore_event_id=found_id
+    )
     if _overlaps(new_start, new_end, busy):
         return {
             "status": "conflict",
-            "error": f"الميعاد الجديد {new_date_str} {new_time_str} غير متاح حالياً.",
+            "error": f"الميعاد الجديد {new_date_str} {normalized_time} غير متاح حالياً.",
         }
 
     existing_desc = target_event.get("description", "")
@@ -386,13 +587,30 @@ def cancel_or_reschedule(
         )
         .execute()
     )
-    logger.info("Rescheduled event %s to %s %s", found_id, new_date_str, new_time_str)
+    logger.info("Rescheduled event %s to %s %s", found_id, new_date_str, normalized_time)
+
+    try:
+        from app.tools.sheets_tool import log_lead_or_booking
+
+        log_lead_or_booking(
+            customer_name=updated.get("summary", "غير محدد"),
+            customer_phone=_normalize_phone(customer_phone),
+            intent="reschedule",
+            service=event_service,
+            branch=event_branch,
+            appointment_datetime=f"{new_date_str} {normalized_time}",
+            status="rescheduled",
+            notes=reason,
+            client_config=client_config,
+        )
+    except Exception as sheet_exc:
+        logger.warning("Non-fatal sheet log failure after reschedule: %s", sheet_exc)
 
     return {
         "status": "rescheduled",
         "event_id": updated.get("id", found_id),
         "summary": updated.get("summary", ""),
         "new_date": new_date_str,
-        "new_time": new_time_str,
+        "new_time": normalized_time,
         "timezone": str(tz),
     }
